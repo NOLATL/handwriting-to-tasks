@@ -1,0 +1,6 @@
+*.env
+!*.env.example
+*.db
+*~
+names_lexicon.txt
+__pycache__/

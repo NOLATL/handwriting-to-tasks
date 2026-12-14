@@ -1,0 +1,29 @@
+# Boox pipeline watcher — event-driven (Syncthing Event API long-poll).
+# Long-running service , NOT a oneshot/timer: it must stay
+# up to hold the long-poll connection.
+#
+# Install (user unit, no sudo):
+#   ln -sf "$PWD/ops/boox-pipeline-watcher.service" ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now boox-pipeline-watcher.service
+#   loginctl enable-linger "$USER"   # so it runs without an active login session
+[Unit]
+Description=Boox pipeline watcher (Syncthing ItemFinished -> OCR -> Notion)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+# Credentials/config live ONLY here (chmod 600). See boox_pipeline.env.example.
+EnvironmentFile=%h/boox-ops/boox_pipeline.env
+ExecStart=/usr/bin/python3 %h/boox_pipeline_watcher.py
+Restart=on-failure
+RestartSec=5
+# Modest footprint; this shares the machine with other services.
+CPUWeight=50
+IOWeight=50
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
