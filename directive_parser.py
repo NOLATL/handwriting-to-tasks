@@ -9,14 +9,15 @@ match):
 
     #FU <MM/DD/YY> <text>   -> type "followup"   (has a due date + text;
                                                    YYYY-MM-DD also accepted)
-    #TODO <text>            -> type "todo"        (text, no date)
+    #TODO <text> [<date>]   -> type "todo"        (text; optional due date, first
+                                                   or last, same formats as #FU)
     #PREP <name/company>    -> type "prep"        (meeting-prep flag + text)
     #REF                    -> type "reference"   (no trailing text expected)
     #URGENT                 -> type "urgent"      (priority flag; standalone or
                                                    right after another directive)
 
 A directive's free-text field runs from the end of its fixed part (the tag,
-plus the date for #FU) up to the start of the NEXT directive tag, or the end of
+plus the date for #FU/#TODO) up to the start of the NEXT directive tag, or the end of
 the string. #REF and #URGENT are flags — they capture no free text of their
 own, so any prose after them (e.g. "send pricing" in
 "#FU 08/25/26 #URGENT send pricing") stays as narrative in cleaned_text.
@@ -57,6 +58,15 @@ DATE_ATTEMPT_RE = re.compile(r"\d{1,2}/|\d{4}-")     # token looks date-ish
 DATE_MDY_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})(?!\d)")  # MM/DD/YY(YY)
 DATE_MD_RE = re.compile(r"(\d{1,2})/(\d{1,2})(?!\d)(?!/\d)")          # MM/DD (year assumed)
 DATE_ISO_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")          # YYYY-MM-DD
+
+# A due date at the END of a #TODO's text, with an optional lead-in word that is
+# dropped with it ("... by 12/22"). Must be its own whitespace-delimited token,
+# so ranges and longer slash strings are left alone.
+TODO_TRAILING_DATE_RE = re.compile(
+    r"(?:^|\s+)(?:(?:due(?:\s+(?:by|on))?|by|on)[:\s]\s*|[-\u2013\u2014:]\s*)?"
+    r"\(?(?P<date>\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}(?:/(?:\d{4}|\d{2}))?)\)?[.,;]?\s*$",
+    re.IGNORECASE,
+)
 
 TYPE_NAMES = {
     "FU": "followup",
@@ -112,6 +122,48 @@ def _parse_fu_date(body):
     return None, True, token_end
 
 
+def _valid_todo_date(token):
+    """Return *token* as MM/DD/YY(YY) if it is a real calendar date, else None.
+
+    A bare "1/1" is shorthand for a one-on-one meeting in these notes (see
+    ocr_pipeline.TRANSCRIBE_PROMPT), so it is never read as January 1.
+    """
+    if token == "1/1":
+        return None
+    date, _, _ = _parse_fu_date(token)
+    if not date:
+        return None
+    month, day, year = (int(p) for p in date.split("/"))
+    try:
+        datetime.date(year + 2000 if year < 100 else year, month, day)
+    except ValueError:
+        return None
+    return date
+
+
+def _split_todo_date(field):
+    """Split a #TODO's text into (date, text).
+
+    The due date is optional and may be the first or the last thing written. A
+    date in the middle is part of the sentence and stays there, as does anything
+    that is not a valid date. Never returns empty text: a to-do that is only a
+    date keeps it as its text so the task still has a name.
+    """
+    first = FIRST_TOKEN_RE.match(field)
+    if first:
+        date = _valid_todo_date(first.group(2).strip("():,;."))
+        rest = field[first.end():].lstrip(" \t\n:,;-\u2013\u2014")
+        if date and rest:
+            return date, rest
+    last = TODO_TRAILING_DATE_RE.search(field)
+    if last:
+        date = _valid_todo_date(last.group("date"))
+        rest = field[:last.start()].rstrip(" \t\n:,;-\u2013\u2014")
+        if date and rest:
+            return date, rest
+    return None, field
+
+
 def _extract_text_field(text, region_start, region_end, urgents, consumed):
     """Return (text_field, urgent_flag) for a directive's body region.
 
@@ -140,12 +192,14 @@ def extract_directives(text: str) -> dict:
 
     Returns a dict with:
       - "directives": list of dicts, one per matched tag, in source order. Each
-        has "type", "raw_match", and captured fields: "date"/"text" for #FU,
-        "text" for #TODO/#PREP, plus "urgent" (bool) on #FU/#TODO/#PREP when an
+        has "type", "raw_match", and captured fields: "date"/"text" for #FU
+        and #TODO (a #TODO's date is None when none was written), "text" for
+        #PREP, plus "urgent" (bool) on #FU/#TODO/#PREP when an
         inline #URGENT flag was folded into it.
       - "urgent": bool — whether #URGENT appeared anywhere (inline or standalone).
       - "cleaned_text": the original text with every matched tag removed (and
-        the #FU date), leaving the surrounding prose intact.
+        the #FU date), leaving the surrounding prose intact. A #TODO's date
+        stays here, so the meeting page still reads as written.
 
     #URGENT does not terminate a #FU/#TODO/#PREP text region. Found within one,
     it is stripped out, sets "urgent": True on that directive, and the rest of
@@ -196,17 +250,14 @@ def extract_directives(text: str) -> dict:
                 text, tag_end, seg_end, urgents, consumed_urgents
             )
             removal_spans.append((tag_start, tag_end))
-            collected.append(
-                (
-                    tag_start,
-                    {
-                        "type": dtype,
-                        "text": field,
-                        "urgent": flagged,
-                        "raw_match": text[tag_start:seg_end].strip(),
-                    },
-                )
-            )
+            entry = {"type": dtype}
+            if tag == "TODO":
+                # Optional, so no "needs_date": an undated to-do is just Open.
+                entry["date"], field = _split_todo_date(field)
+            entry["text"] = field
+            entry["urgent"] = flagged
+            entry["raw_match"] = text[tag_start:seg_end].strip()
+            collected.append((tag_start, entry))
 
         elif tag == "REF":
             # Unaffected by the #URGENT change: captures no text, no flag.
@@ -335,6 +386,19 @@ if __name__ == "__main__":
         (
             "CASE 4d — #FU with extra digit in date token (garbled)",
             "#FU 08/128/26 test",
+        ),
+        (
+            "CASE 4g — #TODO with a due date, last or first",
+            "- #TODO Jan Kickoff timing 2026-12-22\n"
+            "- #TODO send deck by 12/22/26 #URGENT\n"
+            "- #TODO 12/23/26 develop training plan",
+        ),
+        (
+            "CASE 4h — #TODO where nothing should be read as a due date",
+            "- #TODO Monthly leadership meeting Cadence\n"
+            "- #TODO schedule 1/1\n"
+            "- #TODO review the 12/15/26 invoice with Sam\n"
+            "- #TODO fix 13/45/26",
         ),
         (
             "CASE 5 — long natural bullet, multiple sentences, no directive",

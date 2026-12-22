@@ -134,7 +134,7 @@ TRANSCRIBE_PROMPT = (
     "'--', '---'). Two dashes means a sub-bullet, so never merge '--' into '-'.\n"
     "  * Heading hashes: write '##' or '###' with no space between the hashes.\n"
     "  * Tags start with '#': #FU, #TODO, #PREP, #REF, #URGENT.\n"
-    "  * A date written right after #FU is digits, either MM/DD/YY (such as "
+    "  * A date written with #FU or #TODO is digits, either MM/DD/YY (such as "
     "12/01/26) or YYYY-MM-DD (such as 2026-12-01). Read it as digits: a vertical "
     "stroke is 1, never the letter l, I or i; a round shape is 0, never o or O."
 )

@@ -11,7 +11,7 @@ The story behind it, with screenshots on a synthetic note: **[jaredcarollo.com/p
 Syncthing ItemFinished event (a notebook page finished syncing)
   -> OCR, per page            qwen3-vl (local, via Ollama)
   -> cleanup                  qwen3:30b-a3b (local): fixes OCR errors without changing meaning or structure
-  -> directive parser         # headings, nested dash bullets, #TODO / #FU <date> / #PREP / #REF / #URGENT
+  -> directive parser         # headings, nested dash bullets, #TODO [date] / #FU <date> / #PREP / #REF / #URGENT
   -> Notion                   a meeting page, follow-ups split out into their own database, dated and flagged
   -> PDF attached             Ghostscript strips embedded audio to fit Notion's 5 MiB limit
   -> ntfy push                with a deep link that opens the page
