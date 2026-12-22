@@ -9,7 +9,11 @@ match):
 
     #FU <MM/DD/YY> <text>   -> type "followup"   (has a due date + text;
                                                    YYYY-MM-DD also accepted)
-    #TODO <text>            -> type "todo"        (text, no date)
+    #TODO [<MM/DD/YY>] <text> [<MM/DD/YY>]  -> type "todo"
+                                                  (optional due date, first or
+                                                   last, same shapes as #FU;
+                                                   no date -> no date, not
+                                                   flagged "needs date")
     #PREP <name/company>    -> type "prep"        (meeting-prep flag + text)
     #REF                    -> type "reference"   (no trailing text expected)
     #URGENT                 -> type "urgent"      (priority flag; standalone or
@@ -41,7 +45,7 @@ URGENT_RE = re.compile(r"#\s?URGENT\b", re.IGNORECASE)
 BULLET_RE = re.compile(r"\n[ \t]*-")
 
 # The date after #FU is handled as ONE atomic whitespace-delimited token (see
-# _parse_fu_date). These match valid date shapes ANCHORED at the token's start;
+# _parse_leading_date). These match valid date shapes ANCHORED at the token's start;
 # whatever the token contains beyond a match is discarded with the token, never
 # left as leftover text.
 #
@@ -66,9 +70,63 @@ TYPE_NAMES = {
     "URGENT": "urgent",
 }
 
+# A #TODO's due date is as often written at the END of the line ("Jan Kickoff
+# timing 2026-12-22") as right after the tag, unlike #FU which always leads
+# with it. This matches a trailing date token, with an optional lead-in word
+# that is dropped with it ("... by 12/22"), so it can be pulled out of the
+# text instead of left in the task title.
+TODO_TRAILING_DATE_RE = re.compile(
+    r"(?:^|\s+)(?:(?:due(?:\s+(?:by|on))?|by|on)[:\s]\s*|[-–—:]\s*)?"
+    r"\(?(?P<date>\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}(?:/(?:\d{4}|\d{2}))?)\)?[.,;]?\s*$",
+    re.IGNORECASE,
+)
 
-def _parse_fu_date(body):
-    """Parse the date immediately following a #FU tag from its *body* region.
+
+def _valid_date_token(token):
+    """Return *token* as MM/DD/YY(YY) if it is a real calendar date, else None.
+
+    A bare "1/1" is shorthand for a one-on-one meeting in these notes (see
+    ocr_pipeline.TRANSCRIBE_PROMPT), so it is never read as January 1st.
+    """
+    if token == "1/1":
+        return None
+    date, needs_date, text_start = _parse_leading_date(token, required=True)
+    # Only accept it if the WHOLE token was consumed as the date (no leftover
+    # junk) — a partial/garbled match here should fall through as plain text.
+    if needs_date or date is None or text_start != len(token):
+        return None
+    # _parse_leading_date only checks digit-count shape, not calendar range
+    # (e.g. "13/45/26" matches MM/DD/YY shape) — reject anything that isn't a
+    # real date.
+    mm, dd, yy = (int(p) for p in date.split("/"))
+    try:
+        datetime.date(yy + 2000 if yy < 100 else yy, mm, dd)
+    except ValueError:
+        return None
+    return date
+
+
+def _split_trailing_todo_date(field):
+    """Pull a trailing due date out of a #TODO's text field, if any.
+
+    Returns (date, text). Only strips the date when doing so leaves some text
+    behind — a to-do that is only a date keeps it as its text so the task
+    still has a name.
+    """
+    m = TODO_TRAILING_DATE_RE.search(field)
+    if not m:
+        return None, field
+    date = _valid_date_token(m.group("date"))
+    if not date:
+        return None, field
+    rest = field[: m.start()].rstrip(" \t–—-:,;")
+    if not rest:
+        return None, field
+    return date, rest
+
+
+def _parse_leading_date(body, required):
+    """Parse the date immediately following a #FU/#TODO tag from its *body*.
 
     The date is treated as ONE atomic whitespace-delimited token — everything
     from the first non-space char up to the next space. Whatever valid MM/DD or
@@ -76,16 +134,24 @@ def _parse_fu_date(body):
     token is then discarded regardless of any garbled remainder, so nothing
     (e.g. "/as", the trailing "8/26" of "08/128/26") bleeds into the text.
 
+    *required* controls what happens when there is no date-looking token at
+    all (empty body, or a plain word like "test"): True (#FU — a date is
+    always expected) reports needs_date=True so the caller flags it; False
+    (#TODO — a date is optional) reports needs_date=False and simply leaves
+    the word as text. A token that DOES look like a date attempt but fails to
+    parse (garbled) is always flagged needs_date=True either way, since the
+    writer clearly tried to give a date.
+
     Returns (date, needs_date, text_start):
       - date: completed MM/DD/YY string, or None if no valid date was found.
-      - needs_date: True when no usable date could be extracted.
+      - needs_date: see above.
       - text_start: index into *body* where the free-text field begins. For a
         date-attempt token that's just past the token; for a plain word (not a
         date attempt, e.g. "test") it's 0 so the word stays as text.
     """
     m = FIRST_TOKEN_RE.match(body)
     if not m:
-        return None, True, 0  # empty body — nothing to consume, no date
+        return None, required, 0  # empty body — nothing to consume, no date
 
     token = m.group(2)
     token_end = m.end()  # index in body just past the token
@@ -93,7 +159,7 @@ def _parse_fu_date(body):
     # A plain word (no leading "<digits>/") is not a date attempt: leave it as
     # text rather than swallowing it.
     if not DATE_ATTEMPT_RE.match(token):
-        return None, True, 0
+        return None, required, 0
 
     # It IS a date attempt — the whole token is consumed no matter what parses.
     iso = DATE_ISO_RE.match(token)
@@ -175,9 +241,13 @@ def extract_directives(text: str) -> dict:
             seg_end = min(seg_end, bullet.start())
         body = text[tag_end:seg_end]
 
-        if tag == "FU":
+        if tag in ("FU", "TODO"):
+            # #FU always expects a date (required=True); #TODO's is optional
+            # (required=False) — see _parse_leading_date's *required* docs.
             entry = {"type": dtype}
-            date, needs_date, text_start = _parse_fu_date(body)
+            date, needs_date, text_start = _parse_leading_date(
+                body, required=(tag == "FU")
+            )
             entry["date"] = date
             entry["needs_date"] = needs_date
             # The date token (if any) is fully consumed from cleaned_text/text.
@@ -186,12 +256,16 @@ def extract_directives(text: str) -> dict:
             field, flagged = _extract_text_field(
                 text, text_abs_start, seg_end, urgents, consumed_urgents
             )
+            if tag == "TODO" and entry["date"] is None and not entry["needs_date"]:
+                trailing_date, field = _split_trailing_todo_date(field)
+                if trailing_date:
+                    entry["date"] = trailing_date
             entry["text"] = field
             entry["urgent"] = flagged
             entry["raw_match"] = text[tag_start:seg_end].strip()
             collected.append((tag_start, entry))
 
-        elif tag in ("TODO", "PREP"):
+        elif tag == "PREP":
             field, flagged = _extract_text_field(
                 text, tag_end, seg_end, urgents, consumed_urgents
             )

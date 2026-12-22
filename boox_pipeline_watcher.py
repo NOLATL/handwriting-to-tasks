@@ -59,6 +59,7 @@ REQUIRED_ENV = [
     "NOTION_API_KEY",
     "NOTION_MEETINGS_DB_ID",
     "NOTION_FOLLOWUPS_DB_ID",
+    "NOTION_TODOS_DB_ID",
 ]
 
 IMAGE_EXTS = (".pdf", ".png")
@@ -90,6 +91,7 @@ def load_config():
         "notion_api_key": os.environ["NOTION_API_KEY"],
         "meetings_db": os.environ["NOTION_MEETINGS_DB_ID"],
         "followups_db": os.environ["NOTION_FOLLOWUPS_DB_ID"],
+        "todos_db": os.environ["NOTION_TODOS_DB_ID"],
         "ntfy_base": os.environ.get("NTFY_BASE", DEFAULT_NTFY_BASE).rstrip("/"),
         "ntfy_topic": os.environ.get("NTFY_BOOX_TOPIC", DEFAULT_NTFY_TOPIC),
         "state_db": os.environ.get("BOOX_STATE_DB", DEFAULT_STATE_DB),
@@ -379,6 +381,7 @@ def process_file(cfg, conn, abs_path, rel_item):
             cfg["notion_api_key"],
             cfg["meetings_db"],
             cfg["followups_db"],
+            cfg["todos_db"],
             save_raw=True,
         )
     except (FileNotFoundError, RuntimeError, NotionError) as exc:
@@ -399,12 +402,12 @@ def process_file(cfg, conn, abs_path, rel_item):
     soft = ""
     if result["failed"] or result["missing"]:
         soft = (
-            f"\n(note: {len(result['failed'])} follow-up error(s), "
+            f"\n(note: {len(result['failed'])} task error(s), "
             f"{len(result['missing'])} relation(s) still unset — see logs)"
         )
     log(
         f"OK: {rel_item} -> {result['meeting_title']} "
-        f"({n_created} follow-up(s)) {result['meeting_url']}"
+        f"({n_created} task(s)) {result['meeting_url']}"
     )
     notify(
         cfg,

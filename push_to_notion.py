@@ -9,18 +9,24 @@ Given one image path, it:
   1. OCRs the image and cleans up the transcription.
   2. Extracts directives from the cleaned text.
   3. Creates ONE Meetings page (title + date + cleaned_text body).
-  4. Creates one Work Follow-ups page per #FU / #TODO directive, related
-     back to the Meeting page.
+  4. Creates one page per directive, related back to the Meeting page:
+     #FU   -> Work Follow-ups database
+     #TODO -> To-Dos database
   5. Prints a summary and a direct URL to the Meeting page.
 
 Config comes from environment variables only (never hardcoded):
     NOTION_API_KEY
     NOTION_MEETINGS_DB_ID
     NOTION_FOLLOWUPS_DB_ID
+    NOTION_TODOS_DB_ID
 
-Scope note: #PREP calendar-matching, #REF->Contacts routing, and Contact
-fuzzy-matching for relations are intentionally NOT implemented here — future
-work. The Contact relation on Work Follow-ups is left unset for now.
+Both the Follow-ups and To-Dos databases are assumed to share the same
+property schema (Task / Status / Priority / Due Date / Source Meeting) — see
+the FOLLOWUP_*_PROP constants below. Adjust those if either database's
+property names differ.
+
+Scope note: #PREP calendar-matching is intentionally NOT implemented here —
+future work.
 """
 
 import argparse
@@ -61,7 +67,7 @@ class NotionError(Exception):
 
 
 def _load_config():
-    """Return (api_key, meetings_db, followups_db) from the environment.
+    """Return (api_key, meetings_db, followups_db, todos_db) from the environment.
 
     Exits the program with a clear message naming the missing variable(s) if
     any are absent — no partial runs.
@@ -70,6 +76,7 @@ def _load_config():
         "NOTION_API_KEY",
         "NOTION_MEETINGS_DB_ID",
         "NOTION_FOLLOWUPS_DB_ID",
+        "NOTION_TODOS_DB_ID",
     ]
     missing = [name for name in required if not os.environ.get(name)]
     if missing:
@@ -84,6 +91,7 @@ def _load_config():
         os.environ["NOTION_API_KEY"],
         os.environ["NOTION_MEETINGS_DB_ID"],
         os.environ["NOTION_FOLLOWUPS_DB_ID"],
+        os.environ["NOTION_TODOS_DB_ID"],
     )
 
 
@@ -657,8 +665,9 @@ def _create_meeting_page(api_key, db_id, title, today_iso, children):
     return page
 
 
-def _create_followup_page(api_key, db_id, directive, meeting_page_id):
-    """Build and create one Work Follow-ups page from a directive dict.
+def _create_task_page(api_key, db_id, directive, meeting_page_id):
+    """Build and create one task page (Work Follow-up or To-Do) from a
+    directive dict, in whichever database *db_id* names.
 
     Returns the created page JSON (raises NotionError on failure).
     """
@@ -695,19 +704,21 @@ def _meeting_url(page_id):
     return "https://www.notion.so/" + page_id.replace("-", "")
 
 
-def run_pipeline(image_path, api_key, meetings_db, followups_db, save_raw=False):
+def run_pipeline(image_path, api_key, meetings_db, followups_db, todos_db, save_raw=False):
     """Run the full note pipeline for one file and create its Notion pages.
 
-    OCR -> cleanup -> directive parse -> single Meeting page -> one Follow-up
-    page per #FU/#TODO, reusing ocr_pipeline / directive_parser exactly (no
-    duplicated logic). This is the shared entry point for BOTH the CLI (main)
-    and the background watcher, so the flow lives in one place.
+    OCR -> cleanup -> directive parse -> single Meeting page -> one task page
+    per #FU (Work Follow-ups db) / #TODO (To-Dos db), reusing ocr_pipeline /
+    directive_parser exactly (no duplicated logic). This is the shared entry
+    point for BOTH the CLI (main) and the background watcher, so the flow
+    lives in one place.
 
     Returns a result dict:
         {meeting_title, meeting_id, meeting_url, created, failed, missing}
-    where created is [(task, relation_state)], failed is [(task, error)] for
-    follow-ups that could not be created (the Meeting still succeeded), and
-    missing is [task] whose Source Meeting relation is still unset.
+    where created is [(task, kind, relation_state)] (kind is "followup" or
+    "todo"), failed is [(task, error)] for a task page that could not be
+    created at all (the Meeting still succeeded), and missing is [task] whose
+    Source Meeting relation is still unset.
 
     Raises on HARD failure (Meeting not created) so callers can each decide how
     to surface it:
@@ -747,18 +758,23 @@ def run_pipeline(image_path, api_key, meetings_db, followups_db, save_raw=False)
     meeting = _create_meeting_page(api_key, meetings_db, title, today_iso, children)
     meeting_id = meeting["id"]
 
-    followup_directives = [
-        d for d in directives if d.get("type") in ("followup", "todo")
+    # Route each task directive to its own database: #FU -> Follow-ups,
+    # #TODO -> To-Dos.
+    task_directives = [
+        (d, followups_db if d.get("type") == "followup" else todos_db)
+        for d in directives
+        if d.get("type") in ("followup", "todo")
     ]
 
-    # Create every follow-up first, remembering its page id.
-    records = []   # (task_title, page_id)
-    failed = []    # (task_title, error) — follow-up that failed to create at all
-    for d in followup_directives:
+    # Create every task page first, remembering its page id and kind.
+    records = []   # (task_title, kind, page_id)
+    failed = []    # (task_title, error) — a task page that failed to create at all
+    for d, db_id in task_directives:
         task_title = d.get("text") or "(no text)"
+        kind = d.get("type")  # "followup" or "todo"
         try:
-            page = _create_followup_page(api_key, followups_db, d, meeting_id)
-            records.append((task_title, page["id"]))
+            page = _create_task_page(api_key, db_id, d, meeting_id)
+            records.append((task_title, kind, page["id"]))
         except NotionError as exc:
             failed.append((task_title, str(exc)))
 
@@ -770,15 +786,17 @@ def run_pipeline(image_path, api_key, meetings_db, followups_db, save_raw=False)
     states = {}
     if records:
         try:
-            states = _reconcile_relations(api_key, records, meeting_id)
+            states = _reconcile_relations(
+                api_key, [(t, pid) for t, _k, pid in records], meeting_id
+            )
         except NotionError as exc:
             failed.append(("relation reconcile", str(exc)))
 
-    created = []   # (task_title, relation_state): set | set (repaired) | MISSING
-    for task_title, page_id in records:
-        created.append((task_title, states.get(page_id, "MISSING")))
+    created = []   # (task_title, kind, relation_state): set | set (repaired) | MISSING
+    for task_title, kind, page_id in records:
+        created.append((task_title, kind, states.get(page_id, "MISSING")))
 
-    missing = [t for t, state in created if state == "MISSING"]
+    missing = [t for t, _k, state in created if state == "MISSING"]
     return {
         "meeting_title": title,
         "meeting_id": meeting_id,
@@ -803,12 +821,13 @@ def main():
     args = parser.parse_args()
     image_path = args.image
 
-    api_key, meetings_db, followups_db = _load_config()
+    api_key, meetings_db, followups_db, todos_db = _load_config()
 
     # The full flow lives in run_pipeline (shared with the background watcher).
     try:
         result = run_pipeline(
-            image_path, api_key, meetings_db, followups_db, save_raw=args.save_raw
+            image_path, api_key, meetings_db, followups_db, todos_db,
+            save_raw=args.save_raw,
         )
     except FileNotFoundError:
         print(f"ERROR: image file not found: {image_path}", file=sys.stderr)
@@ -836,8 +855,14 @@ def main():
     print(f"Meeting page created: {result['meeting_title']}")
     print(f"Meeting URL: {result['meeting_url']}")
     print()
-    print(f"Follow-up entries created: {len(created)}")
-    for t, state in created:
+    followup_created = [(t, s) for t, k, s in created if k == "followup"]
+    todo_created = [(t, s) for t, k, s in created if k == "todo"]
+    print(f"Follow-up entries created: {len(followup_created)}")
+    for t, state in followup_created:
+        print(f"  - {t}")
+        print(f"      Source Meeting relation: {state}")
+    print(f"To-Do entries created: {len(todo_created)}")
+    for t, state in todo_created:
         print(f"  - {t}")
         print(f"      Source Meeting relation: {state}")
 

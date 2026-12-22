@@ -12,7 +12,7 @@ Syncthing ItemFinished event (a notebook page finished syncing)
   -> OCR, per page            qwen3-vl (local, via Ollama)
   -> cleanup                  qwen3:30b-a3b (local): fixes OCR errors without changing meaning or structure
   -> directive parser         # headings, nested dash bullets, #TODO / #FU <date> / #PREP / #REF / #URGENT
-  -> Notion                   a meeting page, follow-ups split out into their own database, dated and flagged
+  -> Notion                   a meeting page; #FU -> Work Follow-ups database, #TODO -> To-Dos database, each dated and flagged
   -> PDF attached             Ghostscript strips embedded audio to fit Notion's 5 MiB limit
   -> ntfy push                with a deep link that opens the page
 ```
@@ -40,7 +40,9 @@ Syncthing ItemFinished event (a notebook page finished syncing)
 ## Setup
 
 Needs Python 3 with `requests`, [Ollama](https://ollama.com) with `qwen3-vl` and `qwen3:30b-a3b` pulled, Ghostscript, Syncthing
-syncing the tablet's export folder, and a Notion integration with two databases (meetings and follow-ups).
+syncing the tablet's export folder, and a Notion integration with three databases (meetings, follow-ups, and to-dos). The
+follow-ups and to-dos databases are expected to share the same property schema (Task / Status / Priority / Due Date / Source
+Meeting).
 
 1. `mkdir -p ~/boox-ops && cp ops/boox_pipeline.env.example ~/boox-ops/boox_pipeline.env && chmod 600 ~/boox-ops/boox_pipeline.env`, then fill it in.
    The comments in the template say where each value comes from.
